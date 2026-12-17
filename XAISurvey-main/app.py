@@ -1,5 +1,6 @@
 import os
 import random
+import re
 from datetime import datetime, timezone
 
 import pandas as pd
@@ -42,15 +43,28 @@ CLASS_OPTIONS = {
 MODEL_NAMES = ["GPT", "Claude", "Gemini", "Llama"]
 MODEL_COLUMNS = [(name, f"explanation_{name}") for name in MODEL_NAMES]
 
+
+def clean_display_text(value):
+    """Remove anonymization tokens such as <user> from participant-facing text.
+
+    The original results CSV is not modified. No replacement tags are added.
+    """
+    text = "" if pd.isna(value) else str(value)
+    text = re.sub(r"<\s*user\s*>", "", text, flags=re.IGNORECASE)
+    # Clean up extra spaces left where username placeholders were removed.
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    text = re.sub(r"\s+([,.;!?])", r"\1", text)
+    return text.strip()
+
 # ==========================================================
 # LOAD AND PREPARE THE ORIGINAL RESULTS FILE
 # ==========================================================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-RESULTS_FILE = os.path.join(BASE_DIR, "track_llm_results.csv")
+RESULTS_FILE = os.path.join(BASE_DIR, "track_A_llm_results.csv")
 
 if not os.path.isfile(RESULTS_FILE):
     st.error(
-        "track_llm_results.csv was not found. Keep it in the same folder as app.py."
+        "track_A_llm_results.csv was not found. Keep it in the same folder as app.py."
     )
     st.stop()
 
@@ -61,7 +75,7 @@ required_results_columns = [
 missing_results = [c for c in required_results_columns if c not in results_df.columns]
 if missing_results:
     st.error(
-        "track_llm_results.csv is missing required columns: "
+        "track_A_llm_results.csv is missing required columns: "
         + ", ".join(missing_results)
     )
     st.stop()
@@ -471,10 +485,10 @@ if page_idx >= 2:
     )
 
     st.markdown("### Here is the text:")
-    st.info(q["sample_text"])
+    st.info(clean_display_text(q["sample_text"]))
 
     st.markdown("### My explanation about this text:")
-    st.write(q["explanation"])
+    st.write(clean_display_text(q["explanation"]))
 
     st.markdown("---")
     st.markdown(
