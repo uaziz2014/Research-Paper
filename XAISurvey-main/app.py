@@ -211,9 +211,22 @@ def save_question(question_index):
     new_row = pd.DataFrame([response])
     if os.path.exists(RESPONSES_FILE):
         old = pd.read_csv(RESPONSES_FILE, dtype=str).fillna("")
-        old = old[~((old["survey_version"] == survey_choice) &
-                    (old["question_number"].astype(str) == str(question_index + 1)))]
-        new_row = pd.concat([old, new_row], ignore_index=True)
+
+        # Backward compatibility: response files created by older app versions
+        # may not contain the newer survey_version/question_number columns.
+        if "survey_version" not in old.columns:
+            old["survey_version"] = ""
+        if "question_number" not in old.columns:
+            old["question_number"] = ""
+
+        # Remove an earlier saved copy of this exact question, if present.
+        same_question = (
+            (old["survey_version"].astype(str) == str(survey_choice)) &
+            (old["question_number"].astype(str) == str(question_index + 1))
+        )
+        old = old.loc[~same_question].copy()
+        new_row = pd.concat([old, new_row], ignore_index=True, sort=False).fillna("")
+
     new_row.to_csv(RESPONSES_FILE, index=False)
 
 
