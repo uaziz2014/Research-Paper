@@ -1,585 +1,439 @@
-import streamlit as st
-import pandas as pd
-from io import StringIO
 import os
-from datetime import datetime
-import numpy as np
-# ==========================================================
-# CONFIG
-# ==========================================================
-st.set_page_config(page_title="XAI Survey App", layout="wide")
-st.title("XAI Survey")
+import random
+from datetime import datetime, timezone
+
+import pandas as pd
+import streamlit as st
 
 # ==========================================================
-# SURVEY VERSION GENERATION
+# CONFIGURATION
 # ==========================================================
-def generate_surveys(df, n_surveys=10, shared_per_dataset=10, unique_per_survey=70):
-    """Create 10 survey versions, each with 30 shared + 70 unique questions."""
-    shared_parts = []
-    for dataset_name, group in df.groupby("dataset", sort=False):
-        if len(group) < shared_per_dataset:
-            raise ValueError(
-                f"Dataset {dataset_name} has only {len(group)} rows; "
-                f"cannot sample {shared_per_dataset} shared questions."
-            )
-        shared_parts.append(
-            group.sample(n=shared_per_dataset, random_state=42)
-        )
+st.set_page_config(page_title="Text Interpretation Survey", layout="wide")
+st.title("Text Interpretation Study")
 
-    shared = pd.concat(shared_parts).drop_duplicates(subset=["id"])
-    remaining = df.loc[~df["id"].isin(shared["id"])].sample(
-        frac=1, random_state=42
-    )
+# Set this to False to hide the optional explanation box on EVERY question.
+# The multiple-choice answer remains mandatory in either setting.
+SHOW_TEXT = True
 
-    required_unique = n_surveys * unique_per_survey
-    if len(remaining) < required_unique:
-        raise ValueError(
-            f"Not enough unique questions: need {required_unique}, "
-            f"but only {len(remaining)} remain after shared questions."
-        )
+# Each survey contains 25 original dataset examples.
+# Each example is shown on four separate pages (one anonymous explanation
+# per page), giving 100 mandatory multiple-choice questions per survey.
+N_SURVEYS = 10
+EXAMPLES_PER_SURVEY = 25
+EXAMPLES_PER_DATASET = {
+    "FairRationales": 8,
+    "HateXplain": 8,
+    "e-SNLI": 9,
+}
 
-    surveys = {}
-    for i in range(n_surveys):
-        start = i * unique_per_survey
-        unique = remaining.iloc[start:start + unique_per_survey]
-        survey = pd.concat([shared, unique]).sample(
-            frac=1, random_state=100 + i
-        )
-        surveys[f"survey_{i + 1}"] = survey.reset_index(drop=True)
-    return surveys
+# One shared example from each dataset appears in every survey version.
+SHARED_PER_DATASET = 1
+RANDOM_SEED = 42
 
+# Classification choices are specific to the source dataset.
+CLASS_OPTIONS = {
+    "HateXplain": ["Hate speech", "Normal", "Offensive"],
+    "FairRationales": ["Positive", "Negative", "No sentiment"],
+    "e-SNLI": ["Entailment", "Contradiction", "Neutral"],
+}
+
+MODEL_COLUMNS = [
+    ("GPT", "approach1_explanation"),
+    ("Claude", "approach2_explanation"),
+    ("Gemini", "approach3_explanation"),
+    ("Llama", "approach4_explanation"),
+]
 
 # ==========================================================
-# LOAD SURVEY DATA
+# LOAD DATA
 # ==========================================================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.path.join(BASE_DIR, "survey_data.csv")
 
-if not os.path.exists(DATA_FILE):
-    st.error(
-        "survey_data.csv was not found. Please keep survey_data.csv "
-        "in the same folder as app.py."
-    )
+if not os.path.isfile(DATA_FILE):
+    st.error("survey_data.csv was not found. Keep it in the same folder as app.py.")
     st.stop()
 
-questions_df = pd.read_csv(DATA_FILE, dtype=str).fillna("")
-questions_df.reset_index(drop=True, inplace=True)
-
+base_df = pd.read_csv(DATA_FILE, dtype=str).fillna("")
 required_columns = [
-    "id", "dataset", "example_id", "page_title", "sample_text",
-    "approach1_title", "approach1_explanation",
-    "approach2_title", "approach2_explanation",
-    "approach3_title", "approach3_explanation",
-    "approach4_title", "approach4_explanation",
+    "id", "dataset", "example_id", "sample_text",
+    "approach1_explanation", "approach2_explanation",
+    "approach3_explanation", "approach4_explanation",
 ]
-missing_columns = [c for c in required_columns if c not in questions_df.columns]
-if missing_columns:
-    st.error(f"The survey data file is missing columns: {', '.join(missing_columns)}")
+missing = [column for column in required_columns if column not in base_df.columns]
+if missing:
+    st.error("survey_data.csv is missing columns: " + ", ".join(missing))
     st.stop()
 
-if questions_df.empty:
-    st.error("survey_data.csv contains no survey questions.")
+unknown_datasets = sorted(set(base_df["dataset"]) - set(CLASS_OPTIONS))
+if unknown_datasets:
+    st.error("No classification options are configured for: " + ", ".join(unknown_datasets))
     st.stop()
 
-# Generate survey versions once per session.
-if "surveys" not in st.session_state:
-    st.session_state.surveys = generate_surveys(questions_df)
+# Validate that each source example has four non-empty explanations.
+for column in ["approach1_explanation", "approach2_explanation",
+               "approach3_explanation", "approach4_explanation"]:
+    if (base_df[column].str.strip() == "").any():
+        st.error(f"Some examples have an empty explanation in {column}.")
+        st.stop()
 
-surveys = st.session_state.surveys
-survey_choice = st.sidebar.selectbox(
-    "Select Survey Version", list(surveys.keys())
-)
-survey_df = surveys[survey_choice]
+# ==========================================================
+# SURVEY GENERATION
+# ==========================================================
+def generate_survey_examples(dataframe, n_surveys=N_SURVEYS):
+    """Create 10 versions with 25 source examples each: 8/8/9 by dataset."""
+    shared_parts = []
+    remaining_by_dataset = {}
+
+    for dataset_name, required_count in EXAMPLES_PER_DATASET.items():
+        group = dataframe[dataframe["dataset"] == dataset_name].copy()
+        if len(group) < required_count:
+            raise ValueError(
+                f"{dataset_name} has {len(group)} examples; "
+                f"{required_count} are required per survey."
+            )
+
+        shared = group.sample(n=SHARED_PER_DATASET, random_state=RANDOM_SEED)
+        shared_parts.append(shared)
+        remaining_by_dataset[dataset_name] = group.drop(index=shared.index).sample(
+            frac=1, random_state=RANDOM_SEED
+        ).reset_index(drop=True)
+
+    shared_examples = pd.concat(shared_parts, ignore_index=True)
+    unique_counts = {
+        name: count - SHARED_PER_DATASET
+        for name, count in EXAMPLES_PER_DATASET.items()
+    }
+
+    for name, count in unique_counts.items():
+        needed = count * n_surveys
+        if len(remaining_by_dataset[name]) < needed:
+            raise ValueError(
+                f"Not enough unique {name} examples for {n_surveys} survey versions."
+            )
+
+    versions = {}
+    for survey_number in range(n_surveys):
+        selected = [shared_examples]
+        for dataset_name, count in unique_counts.items():
+            start = survey_number * count
+            selected.append(remaining_by_dataset[dataset_name].iloc[start:start + count])
+
+        examples = pd.concat(selected, ignore_index=True)
+        examples = examples.sample(frac=1, random_state=RANDOM_SEED + survey_number)
+        versions[f"survey_{survey_number + 1}"] = examples.reset_index(drop=True)
+
+    return versions
+
+
+def expand_examples_to_questions(examples, survey_number):
+    """Turn 25 examples into 100 pages, hiding and randomizing model identity."""
+    rng = random.Random(RANDOM_SEED + survey_number * 1009)
+    pages = []
+
+    for _, example in examples.iterrows():
+        approaches = MODEL_COLUMNS.copy()
+        rng.shuffle(approaches)
+
+        for anonymous_position, (source_model, explanation_column) in enumerate(approaches, start=1):
+            pages.append({
+                "question_id": f"{example['id']}_p{anonymous_position}",
+                "dataset": example["dataset"],
+                "example_id": example["example_id"],
+                "sample_text": example["sample_text"],
+                "explanation": example[explanation_column],
+                # Kept only in the saved research data; never displayed to participants.
+                "source_model": source_model,
+                "anonymous_position": anonymous_position,
+            })
+
+    # Mix all 100 pages so the four versions of an example are not adjacent.
+    rng.shuffle(pages)
+    return pd.DataFrame(pages)
+
+
+if "survey_examples" not in st.session_state:
+    st.session_state.survey_examples = generate_survey_examples(base_df)
+
+survey_names = list(st.session_state.survey_examples.keys())
+survey_choice = st.sidebar.selectbox("Select Survey Version", survey_names)
+survey_number = int(survey_choice.split("_")[-1])
+
+# Reset progress if the selected survey version changes.
+if st.session_state.get("active_survey") != survey_choice:
+    st.session_state.active_survey = survey_choice
+    st.session_state.page_idx = 0
+    st.session_state.finished = False
+    st.session_state.demographics = {}
+    st.session_state.answers = {}
+
+selected_examples = st.session_state.survey_examples[survey_choice]
+survey_df = expand_examples_to_questions(selected_examples, survey_number)
+TOTAL_QUESTIONS = len(survey_df)
+
+if len(selected_examples) != EXAMPLES_PER_SURVEY or TOTAL_QUESTIONS != 100:
+    st.error("Survey generation check failed: expected 25 examples and 100 questions.")
+    st.stop()
 
 RESPONSES_FILE = os.path.join(BASE_DIR, f"Responses_{survey_choice}.csv")
-
 
 # ==========================================================
 # SESSION STATE
 # ==========================================================
 st.session_state.setdefault("page_idx", 0)
-st.session_state.setdefault("cached_answers", {})
 st.session_state.setdefault("finished", False)
+st.session_state.setdefault("demographics", {})
+st.session_state.setdefault("answers", {})
 
 # ==========================================================
-# DEMOGRAPHICS
+# SAVE RESPONSES
 # ==========================================================
-DEMOGRAPHIC_FIELDS = {
-    "age": "",
-    "gender": "",
-    "ethnicity": "",
-    "education": "",
-    "employment": "",
-    "income": "",
-    "marital_status": "",
-    "state": ""
-}
+def save_question(question_index):
+    question = survey_df.iloc[question_index]
+    answer = st.session_state.answers.get(str(question_index), {})
 
-st.session_state.setdefault("demographics", DEMOGRAPHIC_FIELDS.copy())
-
-# ==========================================================
-# SAVE LOGIC
-# ==========================================================
-def append_response(row: dict):
-    df = pd.DataFrame([row])
-    if os.path.exists(RESPONSES_FILE):
-        df = pd.concat([pd.read_csv(RESPONSES_FILE, dtype=str), df], ignore_index=True)
-    df.to_csv(RESPONSES_FILE, index=False)
-
-def save_page(page_idx: int):
-    # Only save actual question pages
-    if page_idx < 2:
-        return
-
-    question_idx = page_idx - 2
-    if question_idx < 0 or question_idx >= len(survey_df):
-        return
-
-    q = survey_df.iloc[question_idx].to_dict()
-
-    row = {
-        "timestamp_utc": datetime.utcnow().isoformat(),
-        "question_id": q["id"],
-        "page_index": page_idx,
-        "page_title": q["page_title"],
+    response = {
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "survey_version": survey_choice,
+        "question_number": question_index + 1,
+        "question_id": question["question_id"],
+        "dataset": question["dataset"],
+        "example_id": question["example_id"],
+        "selected_class": answer.get("selected_class", ""),
+        "participant_reason": answer.get("participant_reason", ""),
+        # Researcher-side metadata; not shown in the participant interface.
+        "source_model": question["source_model"],
+        "anonymous_position": question["anonymous_position"],
     }
+    for key, value in st.session_state.demographics.items():
+        response[f"demo_{key}"] = value
 
-    for k, v in st.session_state.demographics.items():
-        row[f"demo_{k}"] = v
+    new_row = pd.DataFrame([response])
+    if os.path.exists(RESPONSES_FILE):
+        old = pd.read_csv(RESPONSES_FILE, dtype=str).fillna("")
+        old = old[~((old["survey_version"] == survey_choice) &
+                    (old["question_number"].astype(str) == str(question_index + 1)))]
+        new_row = pd.concat([old, new_row], ignore_index=True)
+    new_row.to_csv(RESPONSES_FILE, index=False)
 
-    for a in range(1, 5):
-        for s in ["A", "B", "C"]:
-            row[f"approach{a}_scale{s}"] = st.session_state.get(
-                f"p{page_idx}_a{a}_{s}"
-            )
 
-    append_response(row)
-    st.session_state.cached_answers[str(page_idx)] = row
+def save_all_completed_answers():
+    for index in range(TOTAL_QUESTIONS):
+        answer = st.session_state.answers.get(str(index), {})
+        if answer.get("selected_class"):
+            save_question(index)
 
 # ==========================================================
-# NAVIGATION
+# NAVIGATION HELPERS
 # ==========================================================
-def validate_page():
-    for a in range(1, 5):
-        for s in ["A", "B", "C"]:
-            if st.session_state.get(f"p{page_idx}_a{a}_{s}") is None:
-                return False
-    return True
-
-def next_page():
-    if not validate_page():
-        st.error("Please answer all questions before continuing.")
-        return
-    save_page(st.session_state.page_idx)
-    st.session_state.page_idx += 1
-    st.rerun()
-
-def prev_page():
-    save_page(st.session_state.page_idx)
+def go_previous():
     st.session_state.page_idx -= 1
     st.rerun()
 
-def finish():
-    if not validate_page():
-        st.error("Please answer all questions before finishing.")
+
+def go_next():
+    index = st.session_state.page_idx - 2
+    selected_class = st.session_state.get(f"class_{index}")
+    if not selected_class:
+        st.error("Please select one classification option before continuing.")
         return
-    save_page(st.session_state.page_idx)
-    st.session_state.finished = True
+
+    reason = st.session_state.get(f"reason_{index}", "") if SHOW_TEXT else ""
+    st.session_state.answers[str(index)] = {
+        "selected_class": selected_class,
+        "participant_reason": reason,
+    }
+    save_question(index)
+    st.session_state.page_idx += 1
     st.rerun()
 
 # ==========================================================
-# PAGE LOGIC
+# PAGE 0 — INTRODUCTION (NO AI/LLM DISCLOSURE)
 # ==========================================================
-total_pages = len(survey_df) + 2
 page_idx = st.session_state.page_idx
 
-
-# --------------------------
-# PAGE 0 — STUDY EXPLANATION
-# --------------------------
 if page_idx == 0:
-    st.header("Study Explanation")
-
+    st.header("Study Information")
     st.markdown("""
-    ### **Purpose of this Study**
+Thank you for participating in this study.
 
-    Thank you for participating in this study.
+You will read short text samples and a short explanation about each sample. Please decide which category best describes the text. There are no right or wrong answers for this survey; we are interested in your own judgment.
 
-    You will be shown text examples along with **AI-generated explanations**.  
-    For each explanation, you will be asked to rate it on several criteria.
-
-    There are **no right or wrong answers** — we are interested in your personal judgment and perception.
-    """)
-
-    st.markdown("""
-    ### **What Is Explainable AI (XAI)?**
-
-    Artificial Intelligence systems are often described as **“black boxes”** because it can be difficult to understand *why* they make certain decisions.
-
-    **Explainable AI (XAI)** refers to methods that aim to make AI decisions more understandable to humans by providing explanations of **how or why** a decision was made.
-
-    Different explanation methods may emphasize different aspects of the AI’s reasoning.
-    """)
-
-    st.markdown("""
-    ### **Evaluation Criteria**
-
-    You will rate each explanation using the following criteria:
-
-    ---
-
-    #### **Plausibility**
-
-    Plausibility refers to how **reasonable and convincing** the explanation seems to you.
-
-    - Does the explanation make sense?
-    - Does it seem like a believable reason for the AI’s decision?
-
-    A plausible explanation feels intuitive and easy to understand, even if you are not an AI expert.
-
-    ---
-
-    #### **Faithfulness**
-
-    Faithfulness refers to how well the explanation **accurately reflects the AI model’s actual reasoning process**.
-
-    - Does the explanation truly represent how the AI made its decision?
-    - Or does it seem misleading or oversimplified?
-
-    A faithful explanation closely matches the internal logic of the AI system.
-
-    ---
-
-    #### **Trustworthiness**
-
-    Trustworthiness refers to how much the explanation **increases your confidence in the AI system**.
-
-    - Does the explanation make you trust the AI’s decision more or less?
-    - Would you feel comfortable relying on this explanation?
-
-    A trustworthy explanation helps you feel confident that the AI is behaving reliably and responsibly.
-    """)
-
-    st.info("Please read carefully before continuing.")
-
+Your classification choice is required for every question. You may optionally explain the reason for your choice when the text box is available.
+""")
+    st.info("Please read each text and explanation carefully before answering.")
     if st.button("I Understand — Start Survey"):
         st.session_state.page_idx = 1
         st.rerun()
-
     st.stop()
 
-# --------------------------
-# PAGE 1 — DEMOGRAPHICS
-# --------------------------
+# ==========================================================
+# PAGE 1 — DEMOGRAPHICS (RETAINED FROM THE PREVIOUS APP)
+# ==========================================================
 if page_idx == 1:
-    st.header("Demographics (Required)")
+    st.header("Demographics")
     d = st.session_state.demographics
 
-    # ---------- AGE ----------
-    AGE_OPTIONS = ["Select..."] + list(range(18, 101))
-    
-    # determine index safely
-    if d["age"] in AGE_OPTIONS:
-        age_index = AGE_OPTIONS.index(d["age"])
-    else:
-        age_index = 0
-    
-    d["age"] = st.selectbox(
-        "Age",
-        AGE_OPTIONS,
-        index=age_index
-    )
-
-
-    # ---------- GENDER ----------
-    d["gender"] = st.selectbox(
-        "Gender",
-        ["Select...", "Female", "Male", "Other"],
-        index=0
-        if d["gender"] == ""
-        else ["Select...", "Female", "Male", "Other"].index(d["gender"])
-    )
-
-    # ---------- ETHNICITY ----------
-    ETHNICITY_OPTIONS = [
-        "Select...",
-        "American Indian or Alaska Native",
-        "Asian",
-        "Black or African American",
-        "Native Hawaiian or Other Pacific Islander",
-        "White",
-        "Other",
-        "Prefer not to say",
+    age_options = ["Select..."] + [str(x) for x in range(18, 101)]
+    gender_options = ["Select...", "Female", "Male", "Other", "Prefer not to say"]
+    ethnicity_options = [
+        "Select...", "American Indian or Alaska Native", "Asian",
+        "Black or African American", "Native Hawaiian or Other Pacific Islander",
+        "White", "Other", "Prefer not to say",
+    ]
+    education_options = [
+        "Select...", "No Education", "High school", "College",
+        "Bachelor’s", "Master's", "PhD", "Prefer not to say",
+    ]
+    employment_options = [
+        "Select...", "Full-time", "Part-time", "Student", "Unemployed", "Other",
+    ]
+    income_options = ["Select...", "<25k", "25k–50k", "50k–75k", "75k+", "Prefer not to say"]
+    marital_options = ["Select...", "Single", "Married", "Divorced", "Widowed", "Prefer not to say"]
+    nationality_options = [
+        "Select...", "Afghan", "Albanian", "Algerian", "American", "Argentine",
+        "Australian", "Austrian", "Bangladeshi", "Belgian", "Brazilian", "British",
+        "Canadian", "Chinese", "Danish", "Dutch", "Egyptian", "Finnish", "French",
+        "German", "Greek", "Indian", "Indonesian", "Iranian", "Iraqi", "Irish",
+        "Italian", "Japanese", "Malaysian", "Nepalese", "New Zealander", "Nigerian",
+        "Norwegian", "Pakistani", "Polish", "Portuguese", "Russian", "Saudi",
+        "Somali", "South African", "South Korean", "Spanish", "Sri Lankan", "Swedish",
+        "Swiss", "Syrian", "Turkish", "Ukrainian", "Other", "Prefer not to say",
     ]
 
-    d["ethnicity"] = st.selectbox(
-        "Ethnicity",
-        ETHNICITY_OPTIONS,
-        index=0
-        if d["ethnicity"] == ""
-        else ETHNICITY_OPTIONS.index(d["ethnicity"])
-    )
+    def demographic_select(label, key, options):
+        current = d.get(key, "Select...")
+        index = options.index(current) if current in options else 0
+        d[key] = st.selectbox(label, options, index=index, key=f"demo_widget_{key}")
 
-    # ---------- EDUCATION ----------
-    EDUCATION_OPTIONS = [
-        "Select...",
-        "No Education",
-        "High school",
-        "College",
-        "Bachelor’s",
-        "Master's",
-        "PhD",
-    ]
+    demographic_select("Age", "age", age_options)
+    demographic_select("Gender", "gender", gender_options)
+    demographic_select("Ethnicity", "ethnicity", ethnicity_options)
+    demographic_select("Education", "education", education_options)
+    demographic_select("Employment", "employment", employment_options)
+    demographic_select("Income", "income", income_options)
+    demographic_select("Marital Status", "marital_status", marital_options)
+    demographic_select("Nationality", "nationality", nationality_options)
 
-    d["education"] = st.selectbox(
-        "Education",
-        EDUCATION_OPTIONS,
-        index=0
-        if d["education"] == ""
-        else EDUCATION_OPTIONS.index(d["education"])
-    )
-
-    # ---------- EMPLOYMENT ----------
-    EMPLOYMENT_OPTIONS = [
-        "Select...",
-        "Full-time",
-        "Part-time",
-        "Student",
-        "Unemployed",
-    ]
-
-    d["employment"] = st.selectbox(
-        "Employment",
-        EMPLOYMENT_OPTIONS,
-        index=0
-        if d["employment"] == ""
-        else EMPLOYMENT_OPTIONS.index(d["employment"])
-    )
-
-    # ---------- INCOME ----------
-    INCOME_OPTIONS = [
-        "Select...",
-        "<25k",
-        "25k–50k",
-        "50k–75k",
-        "75k+",
-    ]
-
-    d["income"] = st.selectbox(
-        "Income",
-        INCOME_OPTIONS,
-        index=0
-        if d["income"] == ""
-        else INCOME_OPTIONS.index(d["income"])
-    )
-
-    # ---------- MARITAL STATUS ----------
-    MARITAL_OPTIONS = [
-        "Select...",
-        "Single",
-        "Married",
-        "Divorced",
-    ]
-
-    d["marital_status"] = st.selectbox(
-        "Marital Status",
-        MARITAL_OPTIONS,
-        index=0
-        if d["marital_status"] == ""
-        else MARITAL_OPTIONS.index(d["marital_status"])
-    )
-
-    # ---------- NATIONALITY ----------
-    NATIONALITY_OPTIONS = [
-    "Select...",
-    "Afghan","Albanian","Algerian","American","Andorran","Angolan","Antiguan",
-    "Argentine","Armenian","Australian","Austrian","Azerbaijani",
-
-    "Bahamian","Bahraini","Bangladeshi","Barbadian","Belarusian","Belgian",
-    "Belizean","Beninese","Bhutanese","Bolivian","Bosnian","Botswanan",
-    "Brazilian","British","Bruneian","Bulgarian","Burkinabé","Burmese","Burundian",
-
-    "Cambodian","Cameroonian","Canadian","Cape Verdean","Central African",
-    "Chadian","Chilean","Chinese","Colombian","Comorian","Congolese",
-    "Costa Rican","Croatian","Cuban","Cypriot","Czech",
-
-    "Danish","Djiboutian","Dominican","Dutch",
-
-    "Ecuadorian","Egyptian","Emirati","Equatorial Guinean","Eritrean",
-    "Estonian","Ethiopian",
-
-    "Fijian","Filipino","Finnish","French",
-
-    "Gabonese","Gambian","Georgian","German","Ghanaian","Greek","Grenadian",
-    "Guatemalan","Guinean","Guyanese",
-
-    "Haitian","Honduran","Hungarian",
-
-    "Icelandic","Indian","Indonesian","Iranian","Iraqi","Irish","Israeli","Italian",
-
-    "Jamaican","Japanese","Jordanian",
-
-    "Kazakh","Kenyan","Kiribati","Kuwaiti","Kyrgyz",
-
-    "Laotian","Latvian","Lebanese","Liberian","Libyan","Liechtensteiner",
-    "Lithuanian","Luxembourgish",
-
-    "Macedonian","Malagasy","Malawian","Malaysian","Maldivian","Malian",
-    "Maltese","Marshallese","Mauritanian","Mauritian","Mexican","Micronesian",
-    "Moldovan","Monégasque","Mongolian","Montenegrin","Moroccan","Mozambican",
-
-    "Namibian","Nauruan","Nepalese","New Zealander","Nicaraguan","Nigerian",
-    "Nigerien","North Korean","Norwegian",
-
-    "Omani",
-
-    "Pakistani","Palauan","Panamanian","Papua New Guinean","Paraguayan",
-    "Peruvian","Polish","Portuguese",
-
-    "Qatari",
-
-    "Romanian","Russian","Rwandan",
-
-    "Saint Lucian","Salvadoran","Samoan","San Marinese","Saudi","Scottish",
-    "Senegalese","Serbian","Seychellois","Sierra Leonean","Singaporean",
-    "Slovak","Slovenian","Solomon Islander","Somali","South African",
-    "South Korean","Spanish","Sri Lankan","Sudanese","Surinamese","Swazi",
-    "Swedish","Swiss","Syrian",
-
-    "Taiwanese","Tajik","Tanzanian","Thai","Togolese","Tongan","Trinidadian",
-    "Tunisian","Turkish","Turkmen",
-
-    "Ugandan","Ukrainian","Uruguayan","Uzbek",
-
-    "Vanuatuan","Venezuelan","Vietnamese",
-
-    "Welsh","Yemeni","Zambian","Zimbabwean",
-
-    "Prefer not to say"
-        ]
-
-
-    
-    d["state"] = st.selectbox(
-        "Nationality",
-        NATIONALITY_OPTIONS,
-        index=0 if d["state"] == "" else NATIONALITY_OPTIONS.index(d["state"])
-                                )
-
-
-    # ---------- VALIDATION ----------
-    errors = []
-
-    if d["age"] == "Select...":
-        errors.append("Please select your age.")
-    if d["gender"] == "Select...":
-        errors.append("Please select a gender.")
-    if d["ethnicity"] == "Select...":
-        errors.append("Please select an ethnicity option.")
-    if d["education"] == "Select...":
-        errors.append("Please select education level.")
-    if d["employment"] == "Select...":
-        errors.append("Please select employment status.")
-    if d["income"] == "Select...":
-        errors.append("Please select income range.")
-    if d["marital_status"] == "Select...":
-        errors.append("Please select marital status.")
-    if d["state"] == "Select...":
-        errors.append("Please select your nationality.")
-
-
-    # ---------- NAVIGATION ----------
-    col1, col2 = st.columns(2)
-
-    with col1:
+    left, right = st.columns(2)
+    with left:
         if st.button("Previous"):
             st.session_state.page_idx = 0
             st.rerun()
-
-    with col2:
+    with right:
         if st.button("Continue to Survey"):
-            if errors:
-                for e in errors:
-                    st.error(e)
+            missing_demographics = [
+                label for label, key in [
+                    ("Age", "age"), ("Gender", "gender"), ("Ethnicity", "ethnicity"),
+                    ("Education", "education"), ("Employment", "employment"),
+                    ("Income", "income"), ("Marital status", "marital_status"),
+                    ("Nationality", "nationality"),
+                ] if not d.get(key) or d.get(key) == "Select..."
+            ]
+            if missing_demographics:
+                st.error("Please complete: " + ", ".join(missing_demographics))
             else:
                 st.session_state.page_idx = 2
                 st.rerun()
-
     st.stop()
 
-
-# --------------------------
-# SURVEY PAGE
-# --------------------------
-# --------------------------
-# SURVEY PAGE
-# --------------------------
+# ==========================================================
+# QUESTION PAGES — ONE EXPLANATION AND ONE REQUIRED MCQ PER PAGE
+# ==========================================================
 if page_idx >= 2:
+    question_index = page_idx - 2
 
-    question_idx = page_idx - 2
-
-    if question_idx >= len(survey_df):
-        st.success("You have completed the survey 🎉")
+    if question_index >= TOTAL_QUESTIONS:
+        st.success("You have completed the survey. Thank you for participating!")
+        save_all_completed_answers()
         if os.path.exists(RESPONSES_FILE):
-            with open(RESPONSES_FILE, "rb") as f:
-                st.download_button("Download responses CSV", f, file_name=os.path.basename(RESPONSES_FILE))
-            st.success("Responses saved successfully.")
-        else:
-            st.info("No responses have been saved yet.")
+            with open(RESPONSES_FILE, "rb") as file:
+                st.download_button(
+                    "Download responses CSV", file,
+                    file_name=os.path.basename(RESPONSES_FILE),
+                    mime="text/csv",
+                )
         st.stop()
 
-    question_number = question_idx + 1
+    q = survey_df.iloc[question_index]
+    question_number = question_index + 1
+    dataset_name = q["dataset"]
+    options = CLASS_OPTIONS[dataset_name]
+    previous_answer = st.session_state.answers.get(str(question_index), {})
 
-    q = survey_df.iloc[question_idx].to_dict()
+    st.markdown(f"## Question {question_number} out of {TOTAL_QUESTIONS}")
+    st.write(
+        "Please read the text and the explanation below. Then choose the category "
+        "that you think best describes the text."
+    )
 
-    st.markdown(f"## Question {question_number} out of {len(survey_df)}.")
+    st.markdown("### Here is the text:")
+    st.info(q["sample_text"])
 
-    st.markdown("""Here is the text:""")
-    st.write(q["sample_text"])
+    st.markdown("### My explanation about this text:")
+    st.write(q["explanation"])
 
+    st.markdown("---")
     st.markdown(
-        """
-    Below you see different explanations to support why the system has assessed the text.  
-    Please read the explanations and rate each explanation for the different attributes below.
-        """
+        "**If you were asked to classify the text above, which one of the following "
+        "represents it best?**"
+    )
+
+    saved_choice = previous_answer.get("selected_class", "")
+    widget_key = f"class_{question_index}"
+    if widget_key not in st.session_state:
+        st.session_state[widget_key] = saved_choice if saved_choice in options else None
+
+    st.radio(
+        "Select one classification (required):",
+        options,
+        key=widget_key,
+        index=None,
+    )
+
+    if SHOW_TEXT:
+        st.markdown("**Why do you think the option selected by you best represents this text?**")
+        st.caption("Optional — you may leave this blank.")
+        st.text_area(
+            "Your reason (optional)",
+            value=previous_answer.get("participant_reason", ""),
+            key=f"reason_{question_index}",
+            height=100,
+            label_visibility="collapsed",
         )
 
     st.markdown("---")
+    previous_col, next_col = st.columns(2)
+    with previous_col:
+        if st.button("Previous", disabled=(question_index == 0)):
+            current_choice = st.session_state.get(widget_key)
+            if current_choice:
+                st.session_state.answers[str(question_index)] = {
+                    "selected_class": current_choice,
+                    "participant_reason": st.session_state.get(f"reason_{question_index}", "") if SHOW_TEXT else "",
+                }
+                save_question(question_index)
+            go_previous()
 
-OPTIONS = [1, 2, 3, 4, 5]
-cached = st.session_state.cached_answers.get(str(page_idx))
+    with next_col:
+        button_label = "Finish & Save" if question_index == TOTAL_QUESTIONS - 1 else "Next"
+        if st.button(button_label, type="primary"):
+            selected_class = st.session_state.get(widget_key)
+            if not selected_class:
+                st.error("Please select one classification option before continuing.")
+            else:
+                st.session_state.answers[str(question_index)] = {
+                    "selected_class": selected_class,
+                    "participant_reason": st.session_state.get(f"reason_{question_index}", "") if SHOW_TEXT else "",
+                }
+                save_question(question_index)
+                if question_index == TOTAL_QUESTIONS - 1:
+                    st.session_state.finished = True
+                    st.session_state.page_idx = TOTAL_QUESTIONS + 2
+                else:
+                    st.session_state.page_idx += 1
+                st.rerun()
 
-for a in range(1, 5):
-    for s in ["A", "B", "C"]:
-        key = f"p{page_idx}_a{a}_{s}"
-        st.session_state.setdefault(
-            key,
-            cached.get(f"approach{a}_scale{s}", None) if cached else None
-        )
-
-cols = st.columns(2)
-for a in range(1, 5):
-    with cols[(a - 1) % 2]:
-        st.subheader(q.get(f"approach{a}_title", f"Approach {a}"))
-        st.caption(q.get(f"approach{a}_explanation", ""))
-
-        st.radio("Plausibility (1 = Low, 5 = High)", OPTIONS, key=f"p{page_idx}_a{a}_A", horizontal=True, index=None, help="How believable and realistic the response is.")
-        st.radio("Faithfulness (1 = Low, 5 = High)", OPTIONS, key=f"p{page_idx}_a{a}_B", horizontal=True, index=None, help="How accurately the response reflects the source or facts.")
-        st.radio("Trustworthiness (1 = Low, 5 = High)", OPTIONS, key=f"p{page_idx}_a{a}_C", horizontal=True, index=None, help="How reliable and credible the response feels overall.")
-
-st.markdown("---")
-
-c1, c2 = st.columns(2)
-with c1:
-    if page_idx > 1 and st.button("Previous"):
-        prev_page()
-with c2:
-    if page_idx < total_pages - 1:
-        if st.button("Next"):
-                next_page()
-    else:
-        if st.button("Finish & Save"):
-            finish()
 
 
 
