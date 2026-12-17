@@ -38,10 +38,10 @@ CLASS_OPTIONS = {
 }
 
 MODEL_COLUMNS = [
-    ("GPT", "approach1_explanation"),
-    ("Claude", "approach2_explanation"),
-    ("Gemini", "approach3_explanation"),
-    ("Llama", "approach4_explanation"),
+    ("GPT", "approach1_explanation", "approach1_classification"),
+    ("Claude", "approach2_explanation", "approach2_classification"),
+    ("Gemini", "approach3_explanation", "approach3_classification"),
+    ("Llama", "approach4_explanation", "approach4_classification"),
 ]
 
 # ==========================================================
@@ -59,6 +59,8 @@ required_columns = [
     "id", "dataset", "example_id", "sample_text",
     "approach1_explanation", "approach2_explanation",
     "approach3_explanation", "approach4_explanation",
+    "approach1_classification", "approach2_classification",
+    "approach3_classification", "approach4_classification",
 ]
 missing = [column for column in required_columns if column not in base_df.columns]
 if missing:
@@ -135,15 +137,33 @@ def expand_examples_to_questions(examples, survey_number):
         approaches = MODEL_COLUMNS.copy()
         rng.shuffle(approaches)
 
-        for anonymous_position, (source_model, explanation_column) in enumerate(approaches, start=1):
+        for anonymous_position, (source_model, explanation_column, class_column) in enumerate(approaches, start=1):
+            model_class = str(example[class_column]).strip()
+            model_explanation = str(example[explanation_column]).strip()
+
+            # A single GPT response was a refusal rather than a valid class label.
+            # Keep it transparent without presenting the refusal text as a class.
+            if model_class.lower().startswith("i'm sorry"):
+                model_class = "no classification provided"
+
+            if example["dataset"] == "e-SNLI":
+                framed_explanation = (
+                    f"I think this hypothesis has {model_class} because {model_explanation}"
+                )
+            else:
+                framed_explanation = (
+                    f"I think this sentence is {model_class} because {model_explanation}"
+                )
+
             pages.append({
                 "question_id": f"{example['id']}_p{anonymous_position}",
                 "dataset": example["dataset"],
                 "example_id": example["example_id"],
                 "sample_text": example["sample_text"],
-                "explanation": example[explanation_column],
-                # Kept only in the saved research data; never displayed to participants.
+                "explanation": framed_explanation,
+                # Researcher-side metadata; never displayed to participants.
                 "source_model": source_model,
+                "model_classification": model_class,
                 "anonymous_position": anonymous_position,
             })
 
@@ -446,7 +466,6 @@ if page_idx >= 2:
                 else:
                     st.session_state.page_idx += 1
                 st.rerun()
-
 
 
 
