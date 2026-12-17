@@ -46,11 +46,11 @@ MODEL_COLUMNS = [(name, f"explanation_{name}") for name in MODEL_NAMES]
 # LOAD AND PREPARE THE ORIGINAL RESULTS FILE
 # ==========================================================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-RESULTS_FILE = os.path.join(BASE_DIR, "track_A_llm_results.csv")
+RESULTS_FILE = os.path.join(BASE_DIR, "track_llm_results.csv")
 
 if not os.path.isfile(RESULTS_FILE):
     st.error(
-        "track_A_llm_results.csv was not found. Keep it in the same folder as app.py."
+        "track_llm_results.csv was not found. Keep it in the same folder as app.py."
     )
     st.stop()
 
@@ -61,7 +61,7 @@ required_results_columns = [
 missing_results = [c for c in required_results_columns if c not in results_df.columns]
 if missing_results:
     st.error(
-        "track_A_llm_results.csv is missing required columns: "
+        "track_llm_results.csv is missing required columns: "
         + ", ".join(missing_results)
     )
     st.stop()
