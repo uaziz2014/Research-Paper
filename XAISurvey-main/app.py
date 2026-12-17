@@ -37,47 +37,116 @@ CLASS_OPTIONS = {
     "e-SNLI": ["Entailment", "Contradiction", "Neutral"],
 }
 
-MODEL_COLUMNS = [
-    ("GPT", "approach1_explanation", "approach1_classification"),
-    ("Claude", "approach2_explanation", "approach2_classification"),
-    ("Gemini", "approach3_explanation", "approach3_classification"),
-    ("Llama", "approach4_explanation", "approach4_classification"),
-]
+# Read ALL survey content and model classifications directly from the
+# original experiment-results file. No separate survey_data.csv is required.
+MODEL_NAMES = ["GPT", "Claude", "Gemini", "Llama"]
+MODEL_COLUMNS = [(name, f"explanation_{name}") for name in MODEL_NAMES]
 
 # ==========================================================
-# LOAD DATA
+# LOAD AND PREPARE THE ORIGINAL RESULTS FILE
 # ==========================================================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_FILE = os.path.join(BASE_DIR, "survey_data.csv")
+RESULTS_FILE = os.path.join(BASE_DIR, "track_A_llm_results.csv")
 
-if not os.path.isfile(DATA_FILE):
-    st.error("survey_data.csv was not found. Keep it in the same folder as app.py.")
+if not os.path.isfile(RESULTS_FILE):
+    st.error(
+        "track_A_llm_results.csv was not found. Keep it in the same folder as app.py."
+    )
     st.stop()
 
-base_df = pd.read_csv(DATA_FILE, dtype=str).fillna("")
-required_columns = [
-    "id", "dataset", "example_id", "sample_text",
-    "approach1_explanation", "approach2_explanation",
-    "approach3_explanation", "approach4_explanation",
-    "approach1_classification", "approach2_classification",
-    "approach3_classification", "approach4_classification",
+results_df = pd.read_csv(RESULTS_FILE, dtype=str).fillna("")
+required_results_columns = [
+    "dataset", "example_id", "input_text", "model", "predicted_label", "explanation"
 ]
-missing = [column for column in required_columns if column not in base_df.columns]
-if missing:
-    st.error("survey_data.csv is missing columns: " + ", ".join(missing))
+missing_results = [c for c in required_results_columns if c not in results_df.columns]
+if missing_results:
+    st.error(
+        "track_A_llm_results.csv is missing required columns: "
+        + ", ".join(missing_results)
+    )
     st.stop()
+
+# Keep only the four models used in this survey.
+results_df = results_df[results_df["model"].isin(MODEL_NAMES)].copy()
+if results_df.empty:
+    st.error("No results were found for GPT, Claude, Gemini and Llama.")
+    st.stop()
+
+if results_df.duplicated(["dataset", "example_id", "model"]).any():
+    st.error(
+        "track_A_llm_results.csv contains duplicate dataset/example_id/model records."
+    )
+    st.stop()
+
+# Every original example must have the same input text across its four model rows.
+text_counts = results_df.groupby(["dataset", "example_id"])["input_text"].nunique()
+if (text_counts > 1).any():
+    st.error("An example has inconsistent input_text values across its model results.")
+    st.stop()
+
+model_counts = results_df.groupby(["dataset", "example_id"])["model"].nunique()
+if (model_counts != len(MODEL_NAMES)).any():
+    st.error(
+        "Every example must have one result from each of the four models "
+        "(GPT, Claude, Gemini and Llama)."
+    )
+    st.stop()
+
+# Build one internal row per original example. The explanations and labels are
+# taken directly from the original CSV; no data is duplicated into another file.
+base_df = (
+    results_df.pivot(
+        index=["dataset", "example_id"],
+        columns="model",
+        values=["explanation", "predicted_label"],
+    )
+    .reset_index()
+)
+base_df.columns = [
+    "_".join(str(part) for part in col if str(part)) if isinstance(col, tuple) else str(col)
+    for col in base_df.columns
+]
+
+# Recover the original input text for each dataset/example pair.
+input_texts = (
+    results_df.drop_duplicates(["dataset", "example_id"])
+    .set_index(["dataset", "example_id"])["input_text"]
+)
+base_df["sample_text"] = [
+    input_texts.loc[(row.dataset, row.example_id)]
+    for row in base_df[["dataset", "example_id"]].itertuples(index=False)
+]
+base_df["id"] = base_df["dataset"].astype(str) + "_" + base_df["example_id"].astype(str)
+
+# Create direct lookup from the original model output rows. These classifications
+# are used in the participant-facing explanation sentence, but model names are
+# never displayed in the survey.
+classification_lookup = {
+    (str(row.dataset), str(row.example_id), str(row.model)): str(row.predicted_label).strip()
+    for row in results_df[["dataset", "example_id", "model", "predicted_label"]]
+        .itertuples(index=False)
+}
 
 unknown_datasets = sorted(set(base_df["dataset"]) - set(CLASS_OPTIONS))
 if unknown_datasets:
     st.error("No classification options are configured for: " + ", ".join(unknown_datasets))
     st.stop()
 
-# Validate that each source example has four non-empty explanations.
-for column in ["approach1_explanation", "approach2_explanation",
-               "approach3_explanation", "approach4_explanation"]:
-    if (base_df[column].str.strip() == "").any():
-        st.error(f"Some examples have an empty explanation in {column}.")
+# Confirm that all four explanations are present for every example.
+for model_name in MODEL_NAMES:
+    explanation_column = f"explanation_{model_name}"
+    if explanation_column not in base_df.columns:
+        st.error(f"Could not prepare explanation data for {model_name}.")
         st.stop()
+    if (base_df[explanation_column].astype(str).str.strip() == "").any():
+        st.error(f"Some examples have an empty explanation for {model_name}.")
+        st.stop()
+
+# Stable dataset order for reproducible survey composition.
+dataset_order = ["FairRationales", "HateXplain", "e-SNLI"]
+base_df["dataset"] = pd.Categorical(base_df["dataset"], categories=dataset_order, ordered=True)
+base_df = base_df.sort_values(["dataset", "example_id"]).reset_index(drop=True)
+base_df["dataset"] = base_df["dataset"].astype(str)
 
 # ==========================================================
 # SURVEY GENERATION
@@ -137,8 +206,9 @@ def expand_examples_to_questions(examples, survey_number):
         approaches = MODEL_COLUMNS.copy()
         rng.shuffle(approaches)
 
-        for anonymous_position, (source_model, explanation_column, class_column) in enumerate(approaches, start=1):
-            model_class = str(example[class_column]).strip()
+        for anonymous_position, (source_model, explanation_column) in enumerate(approaches, start=1):
+            lookup_key = (str(example["dataset"]), str(example["example_id"]), source_model)
+            model_class = classification_lookup[lookup_key]
             model_explanation = str(example[explanation_column]).strip()
 
             # A single GPT response was a refusal rather than a valid class label.
@@ -466,8 +536,6 @@ if page_idx >= 2:
                 else:
                     st.session_state.page_idx += 1
                 st.rerun()
-
-
 
 
 
