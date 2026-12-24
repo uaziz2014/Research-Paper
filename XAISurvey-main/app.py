@@ -2,6 +2,12 @@ import os
 import random
 import re
 from datetime import datetime, timezone
+import json
+import secrets
+import uuid
+
+import psycopg2
+from psycopg2.extras import RealDictCursor
 
 import pandas as pd
 import streamlit as st
@@ -273,21 +279,296 @@ def expand_examples_to_questions(examples, survey_number):
     return pd.DataFrame(pages)
 
 
+
+# ==========================================================
+# SUPABASE / POSTGRESQL CONNECTION
+# ==========================================================
+# Add DATABASE_URL to Streamlit Community Cloud > App > Settings > Secrets.
+# Never put the database password directly in this source file.
+def get_db_connection():
+    try:
+        database_url = st.secrets["DATABASE_URL"]
+    except Exception:
+        st.error(
+            "Database connection is not configured. Add DATABASE_URL to "
+            "Streamlit Community Cloud → App settings → Secrets."
+        )
+        st.stop()
+
+    try:
+        return psycopg2.connect(database_url, sslmode="require", connect_timeout=15)
+    except Exception as exc:
+        st.error(
+            "Could not connect to Supabase. Check DATABASE_URL and make sure "
+            "you are using a supported Supabase connection string. "
+            f"Technical detail: {exc}"
+        )
+        st.stop()
+
+
+def create_participant_assignment():
+    """Atomically assign the next survey version and create a resume token."""
+    participant_id = str(uuid.uuid4())
+    resume_token = secrets.token_urlsafe(32)
+
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            # Lock the single counter row so simultaneous participants cannot
+            # receive the same next assignment.
+            cur.execute(
+                "SELECT last_version FROM survey_assignment_counter "
+                "WHERE counter_id = 1 FOR UPDATE"
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise RuntimeError(
+                    "The survey_assignment_counter row is missing. "
+                    "Run supabase_setup.sql in the Supabase SQL Editor."
+                )
+
+            next_version = (int(row[0]) % N_SURVEYS) + 1
+            cur.execute(
+                "UPDATE survey_assignment_counter "
+                "SET last_version = %s, updated_at = NOW() WHERE counter_id = 1",
+                (next_version,),
+            )
+            cur.execute(
+                """
+                INSERT INTO survey_participants
+                    (participant_id, resume_token, survey_version)
+                VALUES (%s, %s, %s)
+                """,
+                (participant_id, resume_token, next_version),
+            )
+
+    return participant_id, resume_token, next_version
+
+
+def get_participant_by_token(token):
+    if not token:
+        return None
+    with get_db_connection() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT participant_id, survey_version, demographics,
+                       current_question, demographics_completed, completed
+                FROM survey_participants
+                WHERE resume_token = %s
+                """,
+                (token,),
+            )
+            return cur.fetchone()
+
+
+def load_participant_responses(participant_id):
+    with get_db_connection() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT question_number, question_id, selected_class,
+                       participant_reason
+                FROM survey_responses
+                WHERE participant_id = %s
+                ORDER BY question_number
+                """,
+                (participant_id,),
+            )
+            rows = cur.fetchall()
+
+    answers = {}
+    for row in rows:
+        index = int(row["question_number"]) - 1
+        answers[str(index)] = {
+            "selected_class": row["selected_class"] or "",
+            "participant_reason": row["participant_reason"] or "",
+        }
+    return answers
+
+
+def save_participant_demographics(participant_id, demographics):
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE survey_participants
+                SET demographics = %s::jsonb, updated_at = NOW()
+                WHERE participant_id = %s
+                """,
+                (json.dumps(demographics), participant_id),
+            )
+
+
+def save_question(question_index):
+    """Persist one answer in Supabase; upsert prevents duplicate question rows."""
+    question = survey_df.iloc[question_index]
+    answer = st.session_state.answers.get(str(question_index), {})
+
+    if not answer.get("selected_class"):
+        return
+
+    response_timestamp = datetime.now(timezone.utc)
+    demographics = st.session_state.get("demographics", {})
+
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO survey_responses (
+                    participant_id, survey_version, question_number, question_id,
+                    dataset, example_id, input_text, selected_class,
+                    participant_reason, source_model,
+                    ai_original_classification, ai_original_explanation,
+                    anonymous_position, demographics, timestamp_utc
+                )
+                VALUES (
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                    %s::jsonb, %s
+                )
+                ON CONFLICT (participant_id, question_number)
+                DO UPDATE SET
+                    question_id = EXCLUDED.question_id,
+                    dataset = EXCLUDED.dataset,
+                    example_id = EXCLUDED.example_id,
+                    input_text = EXCLUDED.input_text,
+                    selected_class = EXCLUDED.selected_class,
+                    participant_reason = EXCLUDED.participant_reason,
+                    source_model = EXCLUDED.source_model,
+                    ai_original_classification = EXCLUDED.ai_original_classification,
+                    ai_original_explanation = EXCLUDED.ai_original_explanation,
+                    anonymous_position = EXCLUDED.anonymous_position,
+                    demographics = EXCLUDED.demographics,
+                    timestamp_utc = EXCLUDED.timestamp_utc
+                """,
+                (
+                    st.session_state.participant_id,
+                    survey_number,
+                    question_index + 1,
+                    str(question["question_id"]),
+                    str(question["dataset"]),
+                    str(question["example_id"]),
+                    clean_display_text(question["sample_text"]),
+                    str(answer.get("selected_class", "")),
+                    str(answer.get("participant_reason", "")),
+                    str(question["source_model"]),
+                    str(question["ai_original_classification"]),
+                    str(question["ai_original_explanation"]),
+                    int(question["anonymous_position"]),
+                    json.dumps(demographics),
+                    response_timestamp,
+                ),
+            )
+
+            cur.execute(
+                """
+                UPDATE survey_participants
+                SET current_question = GREATEST(current_question, %s),
+                    updated_at = NOW()
+                WHERE participant_id = %s
+                """,
+                (question_index + 1, st.session_state.participant_id),
+            )
+
+
+def mark_participant_completed():
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE survey_participants
+                SET completed = TRUE, current_question = %s, updated_at = NOW()
+                WHERE participant_id = %s
+                """,
+                (TOTAL_QUESTIONS, st.session_state.participant_id),
+            )
+
+
+# ==========================================================
+# LOAD SURVEY VERSIONS AND RESTORE PARTICIPANT SESSION
+# ==========================================================
 if "survey_examples" not in st.session_state:
     st.session_state.survey_examples = generate_survey_examples(base_df)
 
 survey_names = list(st.session_state.survey_examples.keys())
-survey_choice = st.sidebar.selectbox("Select Survey Version", survey_names)
+
+# The resume token is placed in the URL after the participant starts.
+# Returning with the same URL restores their assignment and saved answers.
+resume_token = st.query_params.get("resume", "")
+participant_record = get_participant_by_token(resume_token) if resume_token else None
+
+if resume_token and participant_record is None:
+    st.error(
+        "This resume link is invalid or has expired. Please contact the study "
+        "organiser for assistance. Do not start a second survey unless instructed."
+    )
+    st.stop()
+
+if participant_record:
+    survey_number = int(participant_record["survey_version"])
+    survey_choice = f"survey_{survey_number}"
+    st.session_state.participant_id = str(participant_record["participant_id"])
+    st.session_state.resume_token = resume_token
+    st.session_state.survey_version = survey_choice
+    st.session_state.demographics = participant_record["demographics"] or {}
+    st.session_state.answers = load_participant_responses(
+        st.session_state.participant_id
+    )
+    st.session_state.setdefault("finished", bool(participant_record["completed"]))
+
+    # Restore progress at the first unanswered question.
+    completed_indices = {
+        int(index) for index, answer in st.session_state.answers.items()
+        if answer.get("selected_class")
+    }
+    first_unanswered = next(
+        (i for i in range(100) if i not in completed_indices),
+        100,
+    )
+    st.session_state.page_idx = (
+        102 if participant_record["completed"]
+        else (
+            1 if not participant_record["demographics_completed"]
+            else 2 + first_unanswered
+        )
+    )
+
+else:
+    # No participant token yet: show a landing page. Assignment occurs only
+    # after the participant explicitly presses Start.
+    st.header("Study Information")
+    st.markdown("""
+Thank you for participating in this study.
+
+You will read short text samples and a short explanation about each sample.
+Please decide which category best describes the text. We are interested in
+your own judgement.
+
+Your classification choice is required for every question. You may optionally
+explain the reason for your choice when the text box is available.
+
+**You can pause and return later using the same survey link.**
+""")
+    st.info(
+        "When you start, a survey version will be assigned automatically. "
+        "Please bookmark the page or keep your personal resume link."
+    )
+    if st.button("I Understand — Start Survey", type="primary"):
+        try:
+            participant_id, token, assigned_version = create_participant_assignment()
+            st.session_state.participant_id = participant_id
+            st.session_state.resume_token = token
+            st.session_state.survey_version = f"survey_{assigned_version}"
+            st.session_state.demographics = {}
+            st.session_state.answers = {}
+            st.session_state.finished = False
+            st.session_state.page_idx = 1
+            st.query_params["resume"] = token
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Could not assign a survey. Please try again. Details: {exc}")
+    st.stop()
+
 survey_number = int(survey_choice.split("_")[-1])
-
-# Reset progress if the selected survey version changes.
-if st.session_state.get("active_survey") != survey_choice:
-    st.session_state.active_survey = survey_choice
-    st.session_state.page_idx = 0
-    st.session_state.finished = False
-    st.session_state.demographics = {}
-    st.session_state.answers = {}
-
 selected_examples = st.session_state.survey_examples[survey_choice]
 survey_df = expand_examples_to_questions(selected_examples, survey_number)
 TOTAL_QUESTIONS = len(survey_df)
@@ -296,68 +577,15 @@ if len(selected_examples) != EXAMPLES_PER_SURVEY or TOTAL_QUESTIONS != 100:
     st.error("Survey generation check failed: expected 25 examples and 100 questions.")
     st.stop()
 
-RESPONSES_FILE = os.path.join(BASE_DIR, f"Responses_{survey_choice}.csv")
-
-# ==========================================================
-# SESSION STATE
-# ==========================================================
-st.session_state.setdefault("page_idx", 0)
+# Ensure these keys exist after a fresh session or a restored session.
+st.session_state.setdefault("page_idx", 1)
 st.session_state.setdefault("finished", False)
 st.session_state.setdefault("demographics", {})
 st.session_state.setdefault("answers", {})
 
-# ==========================================================
-# SAVE RESPONSES
-# ==========================================================
-def save_question(question_index):
-    question = survey_df.iloc[question_index]
-    answer = st.session_state.answers.get(str(question_index), {})
-
-    response = {
-        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-        "survey_version": survey_choice,
-        "question_number": question_index + 1,
-        "question_id": question["question_id"],
-        "dataset": question["dataset"],
-        "example_id": question["example_id"],
-        "selected_class": answer.get("selected_class", ""),
-        "participant_reason": answer.get("participant_reason", ""),
-        # Researcher-side metadata; not shown in the participant interface.
-        "source_model": question["source_model"],
-        "ai_original_classification": question["ai_original_classification"],
-        "ai_original_explanation": question["ai_original_explanation"],
-        "anonymous_position": question["anonymous_position"],
-    }
-    for key, value in st.session_state.demographics.items():
-        response[f"demo_{key}"] = value
-
-    new_row = pd.DataFrame([response])
-    if os.path.exists(RESPONSES_FILE):
-        old = pd.read_csv(RESPONSES_FILE, dtype=str).fillna("")
-
-        # Backward compatibility: response files created by older app versions
-        # may not contain the newer survey_version/question_number columns.
-        if "survey_version" not in old.columns:
-            old["survey_version"] = ""
-        if "question_number" not in old.columns:
-            old["question_number"] = ""
-
-        # Remove an earlier saved copy of this exact question, if present.
-        same_question = (
-            (old["survey_version"].astype(str) == str(survey_choice)) &
-            (old["question_number"].astype(str) == str(question_index + 1))
-        )
-        old = old.loc[~same_question].copy()
-        new_row = pd.concat([old, new_row], ignore_index=True, sort=False).fillna("")
-
-    new_row.to_csv(RESPONSES_FILE, index=False)
-
-
-def save_all_completed_answers():
-    for index in range(TOTAL_QUESTIONS):
-        answer = st.session_state.answers.get(str(index), {})
-        if answer.get("selected_class"):
-            save_question(index)
+st.sidebar.success(f"Assigned survey: {survey_number} of {N_SURVEYS}")
+st.sidebar.caption("Your survey assignment is saved. Use this same link to resume.")
+st.sidebar.caption(f"Participant ID: {st.session_state.participant_id}")
 
 # ==========================================================
 # NAVIGATION HELPERS
@@ -367,45 +595,11 @@ def go_previous():
     st.rerun()
 
 
-def go_next():
-    index = st.session_state.page_idx - 2
-    selected_class = st.session_state.get(f"class_{index}")
-    if not selected_class:
-        st.error("Please select one classification option before continuing.")
-        return
-
-    reason = st.session_state.get(f"reason_{index}", "") if SHOW_TEXT else ""
-    st.session_state.answers[str(index)] = {
-        "selected_class": selected_class,
-        "participant_reason": reason,
-    }
-    save_question(index)
-    st.session_state.page_idx += 1
-    st.rerun()
-
 # ==========================================================
-# PAGE 0 — INTRODUCTION (NO AI/LLM DISCLOSURE)
+# DEMOGRAPHICS
 # ==========================================================
 page_idx = st.session_state.page_idx
 
-if page_idx == 0:
-    st.header("Study Information")
-    st.markdown("""
-Thank you for participating in this study.
-
-You will read short text samples and a short explanation about each sample. Please decide which category best describes the text. There are no right or wrong answers for this survey; we are interested in your own judgment.
-
-Your classification choice is required for every question. You may optionally explain the reason for your choice when the text box is available.
-""")
-    st.info("Please read each text and explanation carefully before answering.")
-    if st.button("I Understand — Start Survey"):
-        st.session_state.page_idx = 1
-        st.rerun()
-    st.stop()
-
-# ==========================================================
-# PAGE 1 — DEMOGRAPHICS (RETAINED FROM THE PREVIOUS APP)
-# ==========================================================
 if page_idx == 1:
     st.header("Demographics")
     d = st.session_state.demographics
@@ -424,7 +618,7 @@ if page_idx == 1:
     employment_options = [
         "Select...", "Full-time", "Part-time", "Student", "Unemployed", "Other",
     ]
-    income_options = ["Select...", "<25k", "25k–50k", "50k–75k", "75k+", "Prefer not to say"]
+    income_options = ["Select...", "<25k", "25k–50k", "50k–75k", "75+", "Prefer not to say"]
     marital_options = ["Select...", "Single", "Married", "Divorced", "Widowed", "Prefer not to say"]
     nationality_options = [
         "Select...", "Afghan", "Albanian", "Algerian", "American", "Argentine",
@@ -440,7 +634,10 @@ if page_idx == 1:
     def demographic_select(label, key, options):
         current = d.get(key, "Select...")
         index = options.index(current) if current in options else 0
-        d[key] = st.selectbox(label, options, index=index, key=f"demo_widget_{key}")
+        widget_key = f"demo_widget_{key}"
+        if widget_key not in st.session_state:
+            st.session_state[widget_key] = current
+        d[key] = st.selectbox(label, options, key=widget_key)
 
     demographic_select("Age", "age", age_options)
     demographic_select("Gender", "gender", gender_options)
@@ -451,13 +648,20 @@ if page_idx == 1:
     demographic_select("Marital Status", "marital_status", marital_options)
     demographic_select("Nationality", "nationality", nationality_options)
 
+    # Save demographic changes as they are made, so a browser close does not
+    # discard already selected fields.
+    try:
+        save_participant_demographics(st.session_state.participant_id, d)
+    except Exception as exc:
+        st.error(f"Could not save demographic information: {exc}")
+
     left, right = st.columns(2)
     with left:
         if st.button("Previous"):
             st.session_state.page_idx = 0
             st.rerun()
     with right:
-        if st.button("Continue to Survey"):
+        if st.button("Continue to Survey", type="primary"):
             missing_demographics = [
                 label for label, key in [
                     ("Age", "age"), ("Gender", "gender"), ("Ethnicity", "ethnicity"),
@@ -469,6 +673,13 @@ if page_idx == 1:
             if missing_demographics:
                 st.error("Please complete: " + ", ".join(missing_demographics))
             else:
+                save_participant_demographics(st.session_state.participant_id, d)
+                with get_db_connection() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "UPDATE survey_participants SET demographics_completed = TRUE, updated_at = NOW() WHERE participant_id = %s",
+                            (st.session_state.participant_id,),
+                        )
                 st.session_state.page_idx = 2
                 st.rerun()
     st.stop()
@@ -479,16 +690,10 @@ if page_idx == 1:
 if page_idx >= 2:
     question_index = page_idx - 2
 
-    if question_index >= TOTAL_QUESTIONS:
+    if question_index >= TOTAL_QUESTIONS or st.session_state.get("finished"):
+        mark_participant_completed()
         st.success("You have completed the survey. Thank you for participating!")
-        save_all_completed_answers()
-        if os.path.exists(RESPONSES_FILE):
-            with open(RESPONSES_FILE, "rb") as file:
-                st.download_button(
-                    "Download responses CSV", file,
-                    file_name=os.path.basename(RESPONSES_FILE),
-                    mime="text/csv",
-                )
+        st.info("Your responses have been saved securely. You may close this page.")
         st.stop()
 
     q = survey_df.iloc[question_index]
@@ -497,6 +702,7 @@ if page_idx >= 2:
     options = CLASS_OPTIONS[dataset_name]
     previous_answer = st.session_state.answers.get(str(question_index), {})
 
+    st.progress(len(st.session_state.answers) / TOTAL_QUESTIONS)
     st.markdown(f"## Question {question_number} out of {TOTAL_QUESTIONS}")
     st.write(
         "Please read the text and the explanation below. Then choose the category "
@@ -538,15 +744,29 @@ if page_idx >= 2:
             label_visibility="collapsed",
         )
 
+    # Autosave the selected answer as soon as the participant changes it.
+    current_choice = st.session_state.get(widget_key)
+    current_reason = (
+        st.session_state.get(f"reason_{question_index}", "") if SHOW_TEXT else ""
+    )
+    if current_choice:
+        st.session_state.answers[str(question_index)] = {
+            "selected_class": current_choice,
+            "participant_reason": current_reason,
+        }
+        try:
+            save_question(question_index)
+        except Exception as exc:
+            st.error(f"Your answer could not be saved. Please retry. Details: {exc}")
+
     st.markdown("---")
     previous_col, next_col = st.columns(2)
     with previous_col:
         if st.button("Previous", disabled=(question_index == 0)):
-            current_choice = st.session_state.get(widget_key)
             if current_choice:
                 st.session_state.answers[str(question_index)] = {
                     "selected_class": current_choice,
-                    "participant_reason": st.session_state.get(f"reason_{question_index}", "") if SHOW_TEXT else "",
+                    "participant_reason": current_reason,
                 }
                 save_question(question_index)
             go_previous()
@@ -560,11 +780,12 @@ if page_idx >= 2:
             else:
                 st.session_state.answers[str(question_index)] = {
                     "selected_class": selected_class,
-                    "participant_reason": st.session_state.get(f"reason_{question_index}", "") if SHOW_TEXT else "",
+                    "participant_reason": current_reason,
                 }
                 save_question(question_index)
                 if question_index == TOTAL_QUESTIONS - 1:
                     st.session_state.finished = True
+                    mark_participant_completed()
                     st.session_state.page_idx = TOTAL_QUESTIONS + 2
                 else:
                     st.session_state.page_idx += 1
